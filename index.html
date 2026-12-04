@@ -6,7 +6,7 @@
     <title>iPhone Backup Service</title>
     <style>
         body { margin: 2rem; font: 16px system-ui, sans-serif; color: #222; background: #fafafa; }
-        #terminal { white-space: pre; overflow: auto; height: 70vh; padding: 1rem; color: #eee; background: #111; font: 14px/1.35 monospace; }
+        #terminal { white-space: pre; overflow: auto; height: 70vh; padding: 1rem; color: #eee; background: #111; font: 14px/1.35 monospace; tab-size: 8; }
         #status, #error { white-space: pre-wrap; }
     </style>
 </head>
@@ -19,7 +19,7 @@
     </section>
     <section id="backup" hidden>
         <h2 id="backup-title"></h2>
-        <pre id="terminal" aria-live="polite"></pre>
+        <pre id="terminal"></pre>
         <p id="status">Preparing backup…</p>
     </section>
     <script>
@@ -48,27 +48,43 @@
             }
         }
 
-        // Minimal offline renderer for idevicebackup2's progress redraw controls:
-        // CR, LF, CSI save/restore (s/u), cursor-up (A), and erase-line (K).
+        // Minimal offline line renderer for idevicebackup2's progress redraw controls.
         function createTerminal(element) {
-            const rows = Array.from({length: 24}, () => []);
+            const maxLines = 1000;
+            const lines = [""];
             let row = 0, col = 0, saved = [0, 0], escape = "";
-            const width = 120;
             function render() {
-                element.textContent = rows.map((line, i) => {
-                    const copy = line.slice();
-                    if (i === row) copy[col] = "▌";
-                    return copy.join("");
-                }).join("\n");
-                element.scrollTop = element.scrollHeight;
+                const follow = element.scrollTop + element.clientHeight >= element.scrollHeight - 2;
+                element.textContent = lines.join("\n");
+                if (follow) element.scrollTop = element.scrollHeight;
             }
             function put(ch) {
                 if (ch === "\r") { col = 0; return; }
-                if (ch === "\n") { row = Math.min(row + 1, rows.length - 1); return; }
+                if (ch === "\n") {
+                    row++;
+                    col = 0;
+                    if (row === lines.length) lines.push("");
+                    trim();
+                    return;
+                }
+                if (ch === "\t") {
+                    const spaces = 8 - (col % 8);
+                    for (let i = 0; i < spaces; i++) put(" ");
+                    return;
+                }
                 if (ch === "\b") { col = Math.max(col - 1, 0); return; }
                 if (ch < " ") return;
-                if (col >= width) { col = 0; row = Math.min(row + 1, rows.length - 1); }
-                rows[row][col++] = ch;
+                const chars = Array.from(lines[row]);
+                while (chars.length < col) chars.push(" ");
+                chars[col++] = ch;
+                lines[row] = chars.join("");
+            }
+            function trim() {
+                if (lines.length <= maxLines) return;
+                const count = lines.length - maxLines;
+                lines.splice(0, count);
+                row -= count;
+                saved[0] -= count;
             }
             function feed(text) {
                 for (const ch of text) {
@@ -76,56 +92,78 @@
                         escape += ch;
                         if (escape === "\x1b[") continue;
                         if (escape.startsWith("\x1b[")) {
-                            if (!/[A-Za-z]/.test(ch)) continue;
-                            const op = ch, n = Number(escape.slice(2, -1)) || 1;
-                            if (op === "s") saved = [row, col];
-                            else if (op === "u") [row, col] = saved;
-                            else if (op === "A") row = Math.max(0, row - n);
-                            else if (op === "K") {
-                                const mode = Number(escape.slice(2, -1)) || 0;
-                                if (mode === 0) rows[row].splice(col);
-                                else if (mode === 1) for (let i = 0; i <= col; i++) rows[row][i] = " ";
-                                else if (mode === 2) rows[row] = [];
+                            // CSI final bytes are 0x40..0x7e; cap parser state
+                            // so malformed input cannot grow the buffer forever.
+                            if (ch >= "@" && ch <= "~") {
+                                const body = escape.slice(2, -1);
+                                const params = body === "" ? [] : body.split(";").map(Number);
+                                const n = params[0] || 1;
+                                if (ch === "s") saved = [row, col];
+                                else if (ch === "u") {
+                                    row = Math.max(0, Math.min(saved[0], lines.length - 1));
+                                    col = Math.max(0, saved[1]);
+                                } else if (ch === "A") row = Math.max(0, row - n);
+                                else if (ch === "K") {
+                                    const chars = Array.from(lines[row]);
+                                    const mode = params[0] || 0;
+                                    if (mode === 0) chars.splice(col);
+                                    else if (mode === 1) {
+                                        for (let i = 0; i < Math.min(col + 1, chars.length); i++) chars[i] = " ";
+                                    } else if (mode === 2) chars.length = 0;
+                                    lines[row] = chars.join("");
+                                }
+                                escape = "";
+                            } else if (escape.length > 32 || (ch < " " || ch > "?")) {
+                                escape = "";
                             }
-                            escape = "";
-                        } else escape = "";
+                        } else if (escape.length > 2 || ch !== "[") escape = "";
                     } else if (ch === "\x1b") escape = ch;
                     else put(ch);
                 }
                 render();
             }
-            return {feed, clear: () => { for (const line of rows) line.length = 0; row = col = 0; render(); }};
+            return {feed};
         }
 
         async function startBackup(encodedId) {
             devices.hidden = true;
             backup.hidden = false;
-            const id = decodeURIComponent(encodedId);
-            document.getElementById("backup-title").textContent = `Backup: ${id}`;
             const terminal = createTerminal(document.getElementById("terminal"));
             const status = document.getElementById("status");
             try {
+                const id = decodeURIComponent(encodedId);
+                document.getElementById("backup-title").textContent = `Backup: ${id}`;
                 // All terminal support is inline; no dependency can fail before starting.
-                const response = await fetch(`/backup/${encodeURIComponent(id)}`);
-                if (!response.ok || !response.body) throw new Error(`Unable to start backup (HTTP ${response.status})`);
+                const response = await fetch(`/backup/${encodedId}`, {cache: "no-store"});
+                if (!response.ok || !response.body) {
+                    const detail = await response.text();
+                    throw new Error(detail || `HTTP ${response.status}`);
+                }
                 const reader = response.body.getReader();
                 const decoder = new TextDecoder("utf-8", {fatal: false});
-                let allText = "";
+                let suffix = "";
+                const suffixLimit = 128;
                 while (true) {
                     const {value, done} = await reader.read();
                     if (done) break;
                     const text = decoder.decode(value, {stream: true});
-                    allText += text;
+                    suffix = (suffix + text).slice(-suffixLimit);
                     terminal.feed(text);
                 }
                 const tail = decoder.decode();
-                if (tail) { allText += tail; terminal.feed(tail); }
-                const result = allText.match(/DONE WITH EXIT CODE (-?\d+)\s*={5,}\s*$/);
-                status.textContent = result
-                    ? (Number(result[1]) === 0 ? "Backup completed successfully." : `Backup failed (exit code ${result[1]}).`)
-                    : "Backup stream ended without a final status; outcome unknown.";
+                if (tail) { suffix = (suffix + tail).slice(-suffixLimit); terminal.feed(tail); }
+                const result = suffix.match(/\n\n={21}\nDONE WITH EXIT CODE (-?\d+)\n={21}\n$/);
+                if (result) {
+                    status.textContent = Number(result[1]) === 0
+                        ? "Backup completed successfully."
+                        : `Backup failed (exit code ${result[1]}).`;
+                } else if (/^ERROR: Device .* not found!$/.test(suffix.trim())) {
+                    status.textContent = suffix.trim();
+                } else {
+                    status.textContent = "Backup stream ended without a final status; outcome unknown.";
+                }
             } catch (err) {
-                status.textContent = `Backup interrupted; outcome unknown. ${err.message}`;
+                status.textContent = `Unable to start backup: ${err.message}`;
             }
         }
 
