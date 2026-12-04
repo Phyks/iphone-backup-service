@@ -3,6 +3,13 @@ iPhone Backup Service
 
 A convenient web wrapper around `idevicebackup2` to allow users to backup their iPhone over USB / network and have live feedback through command line streaming.
 
+Open the service homepage and select a device to start a backup in the browser's
+live progress view. The existing `/backup/<device-id>` URL remains a plain-text
+stream for scripts and other clients. The browser view makes one request per
+visit and reports an interrupted stream as unknown; it does not automatically
+retry or reconnect. Refreshing or revisiting starts another backup request.
+Disconnecting a browser does not currently cancel the underlying backup process.
+
 ## Installation
 
 You will need `stdbuf` on your system (usually provided by GNU coreutils package). You will also need to install `libimobiledevice` on your system, which provides the useful tools to talk to your iPhone (including `idevicebackup2`).

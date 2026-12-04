@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import subprocess
 from pathlib import Path
 from typing import AsyncGenerator
@@ -51,14 +52,14 @@ async def run_command(
 
     assert process.stdout is not None
 
-    while True:
-        try:
-            async for raw_line in process.stdout:
-                yield raw_line.decode(errors="replace")
-        except ValueError:
-            continue
-        else:
-            break
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    while chunk := await process.stdout.read(4096):
+        text = decoder.decode(chunk)
+        if text:
+            yield text
+    remainder = decoder.decode(b"", final=True)
+    if remainder:
+        yield remainder
 
     rc = await process.wait()
     if rc != 0:
@@ -79,6 +80,12 @@ async def run_command(
     yield "\n\n=====================\n"
     yield f"DONE WITH EXIT CODE {rc}\n"
     yield "=====================\n"
+
+
+@app.get("/backup/{device_id}/view", include_in_schema=False)
+async def backup_view(device_id: DeviceID) -> FileResponse:
+    """Serve the browser terminal for a backup."""
+    return FileResponse("index.html")
 
 
 def get_device_name(device_id: DeviceID) -> str | None:

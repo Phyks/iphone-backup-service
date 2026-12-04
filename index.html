@@ -5,78 +5,132 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>iPhone Backup Service</title>
     <style>
-        body {
-            margin: 0;
-            padding: 0;
-            height: 100vh;
-            display: flex;
-            flex-direction: column;
-            justify-content: center;
-            align-items: center;
-            font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            line-height: 1.6;
-            color: #222;
-            background-color: #fafafa;
-        }
-          
-        h1, h2 {
-            margin: 0 0 0.5em;
-            font-weight: 600;
-            line-height: 1.2;
-        }
-          
-        h1 {
-            font-size: 2rem;
-        }
-          
-        h2 {
-            font-size: 1.5rem;
-        }
-          
-        ul {
-            padding-left: 0;
-            margin: 0 0 1em;
-            list-style-type: none;
-        }
+        body { margin: 2rem; font: 16px system-ui, sans-serif; color: #222; background: #fafafa; }
+        #terminal { white-space: pre; overflow: auto; height: 70vh; padding: 1rem; color: #eee; background: #111; font: 14px/1.35 monospace; }
+        #status, #error { white-space: pre-wrap; }
     </style>
 </head>
 <body>
     <h1>iPhone Backup Service</h1>
-    <h2>Devices</h2>
-    <ul id="device-list">
-        <li>Loading...</li>
-    </ul>
-    <p id="error"></p>
-
+    <section id="devices">
+        <h2>Devices</h2>
+        <ul id="device-list"><li>Loading...</li></ul>
+        <p id="error" role="alert"></p>
+    </section>
+    <section id="backup" hidden>
+        <h2 id="backup-title"></h2>
+        <pre id="terminal" aria-live="polite"></pre>
+        <p id="status">Preparing backup…</p>
+    </section>
     <script>
+        const path = location.pathname.match(/^\/backup\/([^/]+)\/view$/);
+        const devices = document.getElementById("devices");
+        const backup = document.getElementById("backup");
+
         async function loadDevices() {
             try {
                 const response = await fetch("/devices");
-                if (!response.ok) {
-                    throw new Error(`HTTP error! status: ${response.status}`);
-                }
-
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
                 const data = await response.json();
                 const list = document.getElementById("device-list");
-
-                // Clear list
-                list.innerHTML = "";
-
-                if(Object.keys(data).length == 0) {
-                    throw new Error('No devices found.');
-                }
-
-                Object.keys(data).forEach(uuid => {
+                list.replaceChildren();
+                if (!Object.keys(data).length) throw new Error("No devices found.");
+                for (const [uuid, name] of Object.entries(data)) {
                     const li = document.createElement("li");
-                    li.innerHTML = `<a href="/backup/${uuid}">${data[uuid]}</a>`;
-                    list.appendChild(li);
-                });
+                    const link = document.createElement("a");
+                    link.href = `/backup/${encodeURIComponent(uuid)}/view`;
+                    link.textContent = name || uuid;
+                    li.append(link);
+                    list.append(li);
+                }
             } catch (err) {
-                document.getElementById('error').innerHTML = `Failed to load devices: ${err.message}`;
+                document.getElementById("error").textContent = `Failed to load devices: ${err.message}`;
             }
         }
 
-        loadDevices();
+        // Minimal offline renderer for idevicebackup2's progress redraw controls:
+        // CR, LF, CSI save/restore (s/u), cursor-up (A), and erase-line (K).
+        function createTerminal(element) {
+            const rows = Array.from({length: 24}, () => []);
+            let row = 0, col = 0, saved = [0, 0], escape = "";
+            const width = 120;
+            function render() {
+                element.textContent = rows.map((line, i) => {
+                    const copy = line.slice();
+                    if (i === row) copy[col] = "▌";
+                    return copy.join("");
+                }).join("\n");
+                element.scrollTop = element.scrollHeight;
+            }
+            function put(ch) {
+                if (ch === "\r") { col = 0; return; }
+                if (ch === "\n") { row = Math.min(row + 1, rows.length - 1); return; }
+                if (ch === "\b") { col = Math.max(col - 1, 0); return; }
+                if (ch < " ") return;
+                if (col >= width) { col = 0; row = Math.min(row + 1, rows.length - 1); }
+                rows[row][col++] = ch;
+            }
+            function feed(text) {
+                for (const ch of text) {
+                    if (escape) {
+                        escape += ch;
+                        if (escape === "\x1b[") continue;
+                        if (escape.startsWith("\x1b[")) {
+                            if (!/[A-Za-z]/.test(ch)) continue;
+                            const op = ch, n = Number(escape.slice(2, -1)) || 1;
+                            if (op === "s") saved = [row, col];
+                            else if (op === "u") [row, col] = saved;
+                            else if (op === "A") row = Math.max(0, row - n);
+                            else if (op === "K") {
+                                const mode = Number(escape.slice(2, -1)) || 0;
+                                if (mode === 0) rows[row].splice(col);
+                                else if (mode === 1) for (let i = 0; i <= col; i++) rows[row][i] = " ";
+                                else if (mode === 2) rows[row] = [];
+                            }
+                            escape = "";
+                        } else escape = "";
+                    } else if (ch === "\x1b") escape = ch;
+                    else put(ch);
+                }
+                render();
+            }
+            return {feed, clear: () => { for (const line of rows) line.length = 0; row = col = 0; render(); }};
+        }
+
+        async function startBackup(encodedId) {
+            devices.hidden = true;
+            backup.hidden = false;
+            const id = decodeURIComponent(encodedId);
+            document.getElementById("backup-title").textContent = `Backup: ${id}`;
+            const terminal = createTerminal(document.getElementById("terminal"));
+            const status = document.getElementById("status");
+            try {
+                // All terminal support is inline; no dependency can fail before starting.
+                const response = await fetch(`/backup/${encodeURIComponent(id)}`);
+                if (!response.ok || !response.body) throw new Error(`Unable to start backup (HTTP ${response.status})`);
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder("utf-8", {fatal: false});
+                let allText = "";
+                while (true) {
+                    const {value, done} = await reader.read();
+                    if (done) break;
+                    const text = decoder.decode(value, {stream: true});
+                    allText += text;
+                    terminal.feed(text);
+                }
+                const tail = decoder.decode();
+                if (tail) { allText += tail; terminal.feed(tail); }
+                const result = allText.match(/DONE WITH EXIT CODE (-?\d+)\s*={5,}\s*$/);
+                status.textContent = result
+                    ? (Number(result[1]) === 0 ? "Backup completed successfully." : `Backup failed (exit code ${result[1]}).`)
+                    : "Backup stream ended without a final status; outcome unknown.";
+            } catch (err) {
+                status.textContent = `Backup interrupted; outcome unknown. ${err.message}`;
+            }
+        }
+
+        if (path) startBackup(path[1]);
+        else loadDevices();
     </script>
 </body>
 </html>
