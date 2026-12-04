@@ -37,7 +37,7 @@ async def run_command(
             req = requests.get(f"{config.HC_ENDPOINT}/{slug}/start?create=1")
             req.raise_for_status()
         except requests.exceptions.RequestException:
-            yield "\n[ERROR] UNABLE TO REACH HEALTHCHECKS INSTANCE"
+            yield "\n[ERROR] UNABLE TO REACH HEALTHCHECKS INSTANCE\n"
 
     try:
         process = await asyncio.create_subprocess_exec(
@@ -69,13 +69,13 @@ async def run_command(
                 req = requests.get(f"{config.HC_ENDPOINT}/{slug}/fail?create=1")
                 req.raise_for_status()
             except requests.exceptions.RequestException:
-                yield "\n[ERROR] UNABLE TO REACH HEALTHCHECKS INSTANCE"
+                yield "\n[ERROR] UNABLE TO REACH HEALTHCHECKS INSTANCE\n"
     elif config.HC_ENDPOINT:
         try:
             req = requests.get(f"{config.HC_ENDPOINT}/{slug}?create=1")
             req.raise_for_status()
         except requests.exceptions.RequestException:
-            yield "\n[ERROR] UNABLE TO REACH HEALTHCHECKS INSTANCE"
+            yield "\n[ERROR] UNABLE TO REACH HEALTHCHECKS INSTANCE\n"
 
     yield "\n\n=====================\n"
     yield f"DONE WITH EXIT CODE {rc}\n"
@@ -162,9 +162,9 @@ async def backup_device(device_id: DeviceID) -> StreamingResponse:
     # Read and stream output from the idevicebackup2 command
     async def stream() -> AsyncGenerator[str, None]:
         slug = slugify(device_name)
-        yield f"Device slug is {slug}."
+        yield f"Device slug is {slug}.\n"
         if config.HC_ENDPOINT:
-            yield f"\nWill ping HealthChecks instance at {config.HC_ENDPOINT}/{slug}\n"
+            yield f"Will ping HealthChecks instance at {config.HC_ENDPOINT}/{slug}\n"
         async for line in run_command(cmd, slug, cwd=backup_dir):
             yield line
 

@@ -20,7 +20,7 @@
     <section id="backup" hidden>
         <h2 id="backup-title"></h2>
         <pre id="terminal"></pre>
-        <p id="status">Preparing backup…</p>
+        <p id="status" role="status">Preparing backup…</p>
     </section>
     <script>
         const path = location.pathname.match(/^\/backup\/([^/]+)\/view$/);
@@ -51,11 +51,11 @@
         // Minimal offline line renderer for idevicebackup2's progress redraw controls.
         function createTerminal(element) {
             const maxLines = 1000;
-            const lines = [""];
+            const lines = [[]];
             let row = 0, col = 0, saved = [0, 0], escape = "";
             function render() {
                 const follow = element.scrollTop + element.clientHeight >= element.scrollHeight - 2;
-                element.textContent = lines.join("\n");
+                element.textContent = lines.map(line => line.join("")).join("\n");
                 if (follow) element.scrollTop = element.scrollHeight;
             }
             function put(ch) {
@@ -63,7 +63,7 @@
                 if (ch === "\n") {
                     row++;
                     col = 0;
-                    if (row === lines.length) lines.push("");
+                    if (row === lines.length) lines.push([]);
                     trim();
                     return;
                 }
@@ -74,10 +74,9 @@
                 }
                 if (ch === "\b") { col = Math.max(col - 1, 0); return; }
                 if (ch < " ") return;
-                const chars = Array.from(lines[row]);
+                const chars = lines[row];
                 while (chars.length < col) chars.push(" ");
                 chars[col++] = ch;
-                lines[row] = chars.join("");
             }
             function trim() {
                 if (lines.length <= maxLines) return;
@@ -97,20 +96,19 @@
                             if (ch >= "@" && ch <= "~") {
                                 const body = escape.slice(2, -1);
                                 const params = body === "" ? [] : body.split(";").map(Number);
-                                const n = params[0] || 1;
+                                const n = Math.max(params[0] || 1, 1);
                                 if (ch === "s") saved = [row, col];
                                 else if (ch === "u") {
                                     row = Math.max(0, Math.min(saved[0], lines.length - 1));
                                     col = Math.max(0, saved[1]);
                                 } else if (ch === "A") row = Math.max(0, row - n);
                                 else if (ch === "K") {
-                                    const chars = Array.from(lines[row]);
+                                    const chars = lines[row];
                                     const mode = params[0] || 0;
                                     if (mode === 0) chars.splice(col);
                                     else if (mode === 1) {
                                         for (let i = 0; i < Math.min(col + 1, chars.length); i++) chars[i] = " ";
                                     } else if (mode === 2) chars.length = 0;
-                                    lines[row] = chars.join("");
                                 }
                                 escape = "";
                             } else if (escape.length > 32 || (ch < " " || ch > "?")) {
@@ -130,15 +128,18 @@
             backup.hidden = false;
             const terminal = createTerminal(document.getElementById("terminal"));
             const status = document.getElementById("status");
+            let streaming = false;
             try {
                 const id = decodeURIComponent(encodedId);
                 document.getElementById("backup-title").textContent = `Backup: ${id}`;
-                // All terminal support is inline; no dependency can fail before starting.
                 const response = await fetch(`/backup/${encodedId}`, {cache: "no-store"});
-                if (!response.ok || !response.body) {
-                    const detail = await response.text();
-                    throw new Error(detail || `HTTP ${response.status}`);
+                if (!response.ok) {
+                    status.textContent = `Unable to open backup stream (HTTP ${response.status}).`;
+                    return;
                 }
+                if (!response.body) throw new Error("Missing response body.");
+                streaming = true;
+                status.textContent = "Backup in progress…";
                 const reader = response.body.getReader();
                 const decoder = new TextDecoder("utf-8", {fatal: false});
                 let suffix = "";
@@ -163,7 +164,8 @@
                     status.textContent = "Backup stream ended without a final status; outcome unknown.";
                 }
             } catch (err) {
-                status.textContent = `Unable to start backup: ${err.message}`;
+                const message = streaming ? "Backup stream interrupted" : "Unable to open backup stream";
+                status.textContent = `${message}; outcome unknown. ${err.message}`;
             }
         }
 
