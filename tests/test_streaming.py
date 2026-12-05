@@ -290,3 +290,58 @@ def test_cancel_during_terminal_ping_does_not_retry(monkeypatch: pytest.MonkeyPa
         ]
 
     asyncio.run(scenario())
+
+
+def test_term_handled_with_zero_exit_is_still_reported_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        monkeypatch.setattr(main.config, "HC_ENDPOINT", "https://hc.example")
+        monkeypatch.setattr(main, "TERMINATE_GRACE_SECONDS", 0.1)
+        pings: list[str] = []
+        monkeypatch.setattr(main, "_healthcheck_request", pings.append)
+        original = main.asyncio.create_subprocess_exec
+        child: Any = None
+
+        async def capture(*args: Any, **kwargs: Any) -> Any:
+            nonlocal child
+            child = await original(*args, **kwargs)
+            return child
+
+        monkeypatch.setattr(main.asyncio, "create_subprocess_exec", capture)
+        ready = asyncio.Event()
+        hold = asyncio.Event()
+
+        async def consume() -> None:
+            command = main.run_command(
+                [
+                    sys.executable,
+                    "-c",
+                    "import signal,sys; "
+                    "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
+                    "print('READY', flush=True); signal.pause()",
+                ],
+                "device",
+            )
+            try:
+                async for chunk in command:
+                    if "READY" in chunk:
+                        ready.set()
+                    await hold.wait()
+            finally:
+                await command.aclose()
+
+        task = asyncio.create_task(consume())
+        async with asyncio.timeout(5):
+            await ready.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            async with asyncio.timeout(5):
+                await task
+        assert child.returncode == 0
+        assert pings == [
+            "https://hc.example/device/start?create=1",
+            "https://hc.example/device/fail?create=1",
+        ]
+
+    asyncio.run(scenario())

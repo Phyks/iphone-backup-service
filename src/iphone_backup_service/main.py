@@ -39,7 +39,6 @@ async def run_command(
         if not await _ping_healthchecks(f"{config.HC_ENDPOINT}/{slug}/start?create=1"):
             yield "\n[ERROR] UNABLE TO REACH HEALTHCHECKS INSTANCE\n"
 
-    terminal_ping_started = False
     launch = asyncio.create_task(
         asyncio.create_subprocess_exec(
             *cmd,
@@ -56,12 +55,9 @@ async def run_command(
         with anyio.CancelScope(shield=True):
             try:
                 process = await launch
-            except BaseException:
+            except (Exception, asyncio.CancelledError):
                 raise cancellation
-            await _stop_process(process)
-            if config.HC_ENDPOINT and not terminal_ping_started:
-                terminal_ping_started = True
-                await _ping_healthchecks(_terminal_url(slug, process.returncode))
+            await _cleanup_abandoned_process(process, slug)
         raise
     except Exception as exc:
         raise HTTPException(500, f"Failed to start process: {exc}") from exc
@@ -80,22 +76,13 @@ async def run_command(
 
         rc = await process.wait()
     except (asyncio.CancelledError, GeneratorExit):
-        with anyio.CancelScope(shield=True):
-            await _stop_process(process)
-            if config.HC_ENDPOINT and not terminal_ping_started:
-                terminal_ping_started = True
-                await _ping_healthchecks(_terminal_url(slug, process.returncode))
+        await _cleanup_abandoned_process(process, slug)
         raise
     except Exception:
-        with anyio.CancelScope(shield=True):
-            await _stop_process(process)
-            if config.HC_ENDPOINT and not terminal_ping_started:
-                terminal_ping_started = True
-                await _ping_healthchecks(_terminal_url(slug, process.returncode))
+        await _cleanup_abandoned_process(process, slug)
         raise
     healthcheck_ok = True
-    if config.HC_ENDPOINT and not terminal_ping_started:
-        terminal_ping_started = True
+    if config.HC_ENDPOINT:
         healthcheck_ok = await _ping_healthchecks(_terminal_url(slug, rc))
     if rc != 0:
         yield f"\n[ERROR] exited with code {rc}\n"
@@ -107,7 +94,18 @@ async def run_command(
     yield "=====================\n"
 
 
-async def _stop_process(process: asyncio.subprocess.Process) -> None:
+async def _cleanup_abandoned_process(
+    process: asyncio.subprocess.Process, slug: str
+) -> None:
+    with anyio.CancelScope(shield=True):
+        signal_sent = await _stop_process(process)
+        if config.HC_ENDPOINT:
+            await _ping_healthchecks(
+                _terminal_url(slug, process.returncode, forced=signal_sent)
+            )
+
+
+async def _stop_process(process: asyncio.subprocess.Process) -> bool:
     """Terminate a disconnected backup, continuously draining its bounded pipe."""
 
     async def discard_output() -> None:
@@ -116,10 +114,12 @@ async def _stop_process(process: asyncio.subprocess.Process) -> None:
                 pass
 
     drain = asyncio.create_task(discard_output())
+    signal_sent = False
     try:
         if process.returncode is None:
             try:
                 process.terminate()
+                signal_sent = True
             except ProcessLookupError:
                 pass
         try:
@@ -129,18 +129,22 @@ async def _stop_process(process: asyncio.subprocess.Process) -> None:
             if process.returncode is None:
                 try:
                     process.kill()
+                    signal_sent = True
                 except ProcessLookupError:
                     pass
             await process.wait()
         await drain
+        return signal_sent
     finally:
         if not drain.done():
             drain.cancel()
             await asyncio.gather(drain, return_exceptions=True)
 
 
-def _terminal_url(slug: str, returncode: int | None) -> str:
-    outcome = "" if returncode == 0 else "/fail"
+def _terminal_url(
+    slug: str, returncode: int | None, *, forced: bool = False
+) -> str:
+    outcome = "" if returncode == 0 and not forced else "/fail"
     return f"{config.HC_ENDPOINT}/{slug}{outcome}?create=1"
 
 
@@ -161,9 +165,6 @@ def _healthcheck_request(url: str) -> None:
 
 class DisconnectStreamingResponse(StreamingResponse):
     """Stream while independently listening for ASGI http.disconnect."""
-
-    async def listen_for_disconnect(self, receive: Receive) -> None:
-        await super().listen_for_disconnect(receive)
 
     async def stream_response(self, send: Send) -> None:
         async def safe_send(message: Message) -> None:
