@@ -8,7 +8,9 @@ live progress view. The existing `/backup/<device-id>` URL remains a plain-text
 stream for scripts and other clients. The browser view makes one request per
 visit and reports an interrupted stream as unknown; it does not automatically
 retry or reconnect. Refreshing or revisiting starts another backup request.
-Closing the page does not guarantee that the backup is cancelled or completes.
+When the browser or API client disconnects, the service terminates its backup
+process (SIGTERM first, then SIGKILL if needed) and reaps it. A configured
+HealthChecks task is reported as failed on this forced cancellation.
 
 ## Installation
 

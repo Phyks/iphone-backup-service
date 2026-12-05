@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from typing import Any
 
 import pytest
@@ -64,3 +65,103 @@ def test_streams_bounded_chunks_without_waiting_for_newline(
     assert "\r\n" not in output
     assert f"DONE WITH EXIT CODE {returncode}" in output
     assert process.stdout.read_sizes and set(process.stdout.read_sizes) == {4096}
+
+
+@pytest.mark.parametrize(
+    ("script", "expected_signal"),
+    [
+        ("import time; time.sleep(30)", -15),
+        (
+            "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print('x'*200000, flush=True); time.sleep(30)",
+            -9,
+        ),
+    ],
+)
+def test_cancel_reaps_real_child_and_drains_pipe(
+    monkeypatch: pytest.MonkeyPatch, script: str, expected_signal: int
+) -> None:
+    monkeypatch.setattr(main.config, "HC_ENDPOINT", None)
+    monkeypatch.setattr(main, "TERMINATE_GRACE_SECONDS", 0.1)
+
+    async def cancel_after_start() -> int:
+        async def consume() -> None:
+            command = main.run_command([sys.executable, "-c", script], "device")
+            try:
+                async for _ in command:
+                    await asyncio.sleep(30)
+            finally:
+                await command.aclose()
+
+        task = asyncio.create_task(consume())
+        while child is None:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert child.returncode is not None
+        return int(child.returncode)
+
+    original = main.asyncio.create_subprocess_exec
+    child: Any = None
+
+    async def capture(*args: Any, **kwargs: Any) -> Any:
+        nonlocal child
+        child = await original(*args, **kwargs)
+        return child
+
+    monkeypatch.setattr(main.asyncio, "create_subprocess_exec", capture)
+    assert asyncio.run(cancel_after_start()) == expected_signal
+
+
+def test_disconnect_cancels_stream_even_when_send_is_blocked() -> None:
+    async def scenario() -> None:
+        started = asyncio.Event()
+        closed = asyncio.Event()
+        allow_send = asyncio.Event()
+
+        async def body() -> Any:
+            try:
+                started.set()
+                yield "payload"
+                await asyncio.sleep(30)
+            finally:
+                closed.set()
+
+        response = main.DisconnectStreamingResponse(body())
+        received = False
+
+        async def receive() -> dict[str, str]:
+            nonlocal received
+            if not received:
+                received = True
+                await started.wait()
+                return {"type": "http.disconnect"}
+            await asyncio.sleep(30)
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.body" and message.get("body"):
+                await allow_send.wait()
+
+        await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+        assert closed.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_normal_real_child_stream_finishes() -> None:
+    async def collect() -> str:
+        return "".join(
+            [
+                part
+                async for part in main.run_command(
+                    [sys.executable, "-c", "print('complete')"], "device"
+                )
+            ]
+        )
+
+    output = asyncio.run(collect())
+    assert "complete\n" in output
+    assert "DONE WITH EXIT CODE 0" in output
