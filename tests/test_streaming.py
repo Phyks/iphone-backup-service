@@ -70,10 +70,10 @@ def test_streams_bounded_chunks_without_waiting_for_newline(
 @pytest.mark.parametrize(
     ("script", "expected_signal"),
     [
-        ("import time; time.sleep(30)", -15),
+        ("import time; print('READY', flush=True); time.sleep(30)", -15),
         (
             "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-            "print('x'*200000, flush=True); time.sleep(30)",
+            "print('READY', flush=True); print('x'*2000000, flush=True); time.sleep(30)",
             -9,
         ),
     ],
@@ -85,21 +85,25 @@ def test_cancel_reaps_real_child_and_drains_pipe(
     monkeypatch.setattr(main, "TERMINATE_GRACE_SECONDS", 0.1)
 
     async def cancel_after_start() -> int:
+        ready = asyncio.Event()
+
         async def consume() -> None:
             command = main.run_command([sys.executable, "-c", script], "device")
             try:
-                async for _ in command:
-                    await asyncio.sleep(30)
+                async for chunk in command:
+                    if "READY" in chunk:
+                        ready.set()
+                    await asyncio.Event().wait()
             finally:
                 await command.aclose()
 
         task = asyncio.create_task(consume())
-        while child is None:
-            await asyncio.sleep(0.01)
-        await asyncio.sleep(0.1)
+        async with asyncio.timeout(5):
+            await ready.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await task
+            async with asyncio.timeout(5):
+                await task
         assert child.returncode is not None
         return int(child.returncode)
 
@@ -145,13 +149,14 @@ def test_disconnect_cancels_stream_even_when_send_is_blocked() -> None:
             if message["type"] == "http.response.body" and message.get("body"):
                 await allow_send.wait()
 
-        await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+        async with asyncio.timeout(5):
+            await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
         assert closed.is_set()
 
     asyncio.run(scenario())
 
 
-def test_normal_real_child_stream_finishes() -> None:
+def test_normal_real_child_stream_finishes(monkeypatch: pytest.MonkeyPatch) -> None:
     async def collect() -> str:
         return "".join(
             [
@@ -162,6 +167,126 @@ def test_normal_real_child_stream_finishes() -> None:
             ]
         )
 
+    monkeypatch.setattr(main.config, "HC_ENDPOINT", None)
     output = asyncio.run(collect())
     assert "complete\n" in output
     assert "DONE WITH EXIT CODE 0" in output
+
+
+def test_asgi_send_oserror_closes_stream() -> None:
+    async def scenario() -> None:
+        closed = asyncio.Event()
+
+        async def body() -> Any:
+            try:
+                yield "payload"
+            finally:
+                closed.set()
+
+        async def receive() -> dict[str, str]:
+            await asyncio.sleep(30)
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.body":
+                raise OSError("client disconnected")
+
+        async with asyncio.timeout(5):
+            await main.DisconnectStreamingResponse(body())(
+                {"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send
+            )
+        assert closed.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_disconnect_after_process_exit_reports_actual_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        monkeypatch.setattr(main.config, "HC_ENDPOINT", "https://hc.example")
+        original = main.asyncio.create_subprocess_exec
+        child: Any = None
+        pings: list[str] = []
+
+        async def capture(*args: Any, **kwargs: Any) -> Any:
+            nonlocal child
+            child = await original(*args, **kwargs)
+            return child
+
+        monkeypatch.setattr(main.asyncio, "create_subprocess_exec", capture)
+        monkeypatch.setattr(main, "_healthcheck_request", pings.append)
+        stream = main.run_command([sys.executable, "-c", "print('finished')"], "device")
+        assert "finished" in await anext(stream)
+        async with asyncio.timeout(5):
+            await child.wait()
+            await stream.aclose()
+        assert pings == [
+            "https://hc.example/device/start?create=1",
+            "https://hc.example/device?create=1",
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_cancel_racing_process_launch_still_reaps_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        original = main.asyncio.create_subprocess_exec
+        launch_started = asyncio.Event()
+        release_launch = asyncio.Event()
+        child: Any = None
+
+        async def delayed_launch(*args: Any, **kwargs: Any) -> Any:
+            nonlocal child
+            child = await original(*args, **kwargs)
+            launch_started.set()
+            await release_launch.wait()
+            return child
+
+        monkeypatch.setattr(main.config, "HC_ENDPOINT", None)
+        monkeypatch.setattr(main.asyncio, "create_subprocess_exec", delayed_launch)
+        stream = main.run_command([sys.executable, "-c", "import time; time.sleep(30)"], "device")
+        next_chunk = asyncio.create_task(anext(stream))
+        async with asyncio.timeout(5):
+            await launch_started.wait()
+        next_chunk.cancel()
+        release_launch.set()
+        with pytest.raises(asyncio.CancelledError):
+            async with asyncio.timeout(5):
+                await next_chunk
+        assert child.returncode is not None
+
+    asyncio.run(scenario())
+
+
+def test_cancel_during_terminal_ping_does_not_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario() -> None:
+        monkeypatch.setattr(main.config, "HC_ENDPOINT", "https://hc.example")
+        urls: list[str] = []
+        terminal_ping_started = asyncio.Event()
+
+        async def ping(url: str) -> bool:
+            urls.append(url)
+            if "/start?" not in url:
+                terminal_ping_started.set()
+                await asyncio.Event().wait()
+            return True
+
+        monkeypatch.setattr(main, "_ping_healthchecks", ping)
+        stream = main.run_command([sys.executable, "-c", "print('finished')"], "device")
+        assert "finished" in await anext(stream)
+        next_chunk = asyncio.create_task(anext(stream))
+        async with asyncio.timeout(5):
+            await terminal_ping_started.wait()
+        next_chunk.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            async with asyncio.timeout(5):
+                await next_chunk
+        assert urls == [
+            "https://hc.example/device/start?create=1",
+            "https://hc.example/device?create=1",
+        ]
+
+    asyncio.run(scenario())

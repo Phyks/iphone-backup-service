@@ -5,13 +5,14 @@ import asyncio
 import codecs
 import subprocess
 from pathlib import Path
-from typing import Any, AsyncGenerator
+from typing import AsyncGenerator, Awaitable, Callable
 
 import anyio
 import requests
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from slugify import slugify
+from starlette.types import Message, Receive, Scope, Send
 
 from iphone_backup_service import config
 
@@ -35,13 +36,10 @@ async def run_command(
     :return: A generator for the subprocess stdout.
     """
     if config.HC_ENDPOINT:
-        # Ping start healthchecks
-        try:
-            req = requests.get(f"{config.HC_ENDPOINT}/{slug}/start?create=1")
-            req.raise_for_status()
-        except requests.exceptions.RequestException:
+        if not await _ping_healthchecks(f"{config.HC_ENDPOINT}/{slug}/start?create=1"):
             yield "\n[ERROR] UNABLE TO REACH HEALTHCHECKS INSTANCE\n"
 
+    terminal_ping_started = False
     launch = asyncio.create_task(
         asyncio.create_subprocess_exec(
             *cmd,
@@ -53,16 +51,17 @@ async def run_command(
     )
     try:
         process = await asyncio.shield(launch)
-    except (asyncio.CancelledError, GeneratorExit):
+    except (asyncio.CancelledError, GeneratorExit) as cancellation:
         # If cancellation raced process creation, take ownership of the child.
         with anyio.CancelScope(shield=True):
             try:
                 process = await launch
-            except Exception:
-                raise
+            except BaseException:
+                raise cancellation
             await _stop_process(process)
-            if config.HC_ENDPOINT:
-                await _report_abandoned_backup(slug)
+            if config.HC_ENDPOINT and not terminal_ping_started:
+                terminal_ping_started = True
+                await _ping_healthchecks(_terminal_url(slug, process.returncode))
         raise
     except Exception as exc:
         raise HTTPException(500, f"Failed to start process: {exc}") from exc
@@ -83,23 +82,25 @@ async def run_command(
     except (asyncio.CancelledError, GeneratorExit):
         with anyio.CancelScope(shield=True):
             await _stop_process(process)
-            if config.HC_ENDPOINT:
-                await _report_abandoned_backup(slug)
+            if config.HC_ENDPOINT and not terminal_ping_started:
+                terminal_ping_started = True
+                await _ping_healthchecks(_terminal_url(slug, process.returncode))
         raise
+    except Exception:
+        with anyio.CancelScope(shield=True):
+            await _stop_process(process)
+            if config.HC_ENDPOINT and not terminal_ping_started:
+                terminal_ping_started = True
+                await _ping_healthchecks(_terminal_url(slug, process.returncode))
+        raise
+    healthcheck_ok = True
+    if config.HC_ENDPOINT and not terminal_ping_started:
+        terminal_ping_started = True
+        healthcheck_ok = await _ping_healthchecks(_terminal_url(slug, rc))
     if rc != 0:
         yield f"\n[ERROR] exited with code {rc}\n"
-        if config.HC_ENDPOINT:
-            try:
-                req = requests.get(f"{config.HC_ENDPOINT}/{slug}/fail?create=1")
-                req.raise_for_status()
-            except requests.exceptions.RequestException:
-                yield "\n[ERROR] UNABLE TO REACH HEALTHCHECKS INSTANCE\n"
-    elif config.HC_ENDPOINT:
-        try:
-            req = requests.get(f"{config.HC_ENDPOINT}/{slug}?create=1")
-            req.raise_for_status()
-        except requests.exceptions.RequestException:
-            yield "\n[ERROR] UNABLE TO REACH HEALTHCHECKS INSTANCE\n"
+    if config.HC_ENDPOINT and not healthcheck_ok:
+        yield "\n[ERROR] UNABLE TO REACH HEALTHCHECKS INSTANCE\n"
 
     yield "\n\n=====================\n"
     yield f"DONE WITH EXIT CODE {rc}\n"
@@ -138,14 +139,19 @@ async def _stop_process(process: asyncio.subprocess.Process) -> None:
             await asyncio.gather(drain, return_exceptions=True)
 
 
-async def _report_abandoned_backup(slug: str) -> None:
-    """Best-effort HealthChecks failure ping without blocking ASGI cleanup."""
-    url = f"{config.HC_ENDPOINT}/{slug}/fail?create=1"
+def _terminal_url(slug: str, returncode: int | None) -> str:
+    outcome = "" if returncode == 0 else "/fail"
+    return f"{config.HC_ENDPOINT}/{slug}{outcome}?create=1"
+
+
+async def _ping_healthchecks(url: str) -> bool:
+    """Bounded HealthChecks request, performed away from the event loop."""
     try:
         with anyio.fail_after(HEALTHCHECK_TIMEOUT_SECONDS):
             await anyio.to_thread.run_sync(_healthcheck_request, url, abandon_on_cancel=True)
+        return True
     except (TimeoutError, requests.exceptions.RequestException):
-        pass
+        return False
 
 
 def _healthcheck_request(url: str) -> None:
@@ -156,49 +162,47 @@ def _healthcheck_request(url: str) -> None:
 class DisconnectStreamingResponse(StreamingResponse):
     """Stream while independently listening for ASGI http.disconnect."""
 
-    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        await send(
-            {
-                "type": "http.response.start",
-                "status": self.status_code,
-                "headers": self.raw_headers,
-            }
-        )
-        disconnected = asyncio.Event()
+    async def listen_for_disconnect(self, receive: Receive) -> None:
+        await super().listen_for_disconnect(receive)
 
-        async def send_body() -> None:
+    async def stream_response(self, send: Send) -> None:
+        async def safe_send(message: Message) -> None:
             try:
-                async for chunk in self.body_iterator:
-                    if not isinstance(chunk, bytes):
-                        chunk = chunk.encode(self.charset)
-                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
-                await send({"type": "http.response.body", "body": b"", "more_body": False})
-            finally:
-                close = getattr(self.body_iterator, "aclose", None)
-                if close is not None:
+                await send(message)
+            except OSError as exc:
+                raise _ASGISendDisconnected from exc
+
+        try:
+            await super().stream_response(safe_send)
+        except _ASGISendDisconnected:
+            return
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def run_and_cancel(
+            other: Callable[[], Awaitable[None]], task_group: anyio.abc.TaskGroup
+        ) -> None:
+            await other()
+            task_group.cancel_scope.cancel()
+
+        try:
+            async with anyio.create_task_group() as task_group:
+                task_group.start_soon(
+                    run_and_cancel, lambda: self.stream_response(send), task_group
+                )
+                task_group.start_soon(
+                    run_and_cancel, lambda: self.listen_for_disconnect(receive), task_group
+                )
+            if self.background is not None:
+                await self.background()
+        finally:
+            close = getattr(self.body_iterator, "aclose", None)
+            if close is not None:
+                with anyio.CancelScope(shield=True):
                     await close()
 
-        async def watch_disconnect() -> None:
-            while True:
-                message = await receive()
-                if message["type"] == "http.disconnect":
-                    disconnected.set()
-                    return
 
-        sender = asyncio.create_task(send_body())
-        watcher = asyncio.create_task(watch_disconnect())
-        try:
-            done, _ = await asyncio.wait((sender, watcher), return_when=asyncio.FIRST_COMPLETED)
-            if watcher in done and disconnected.is_set():
-                sender.cancel()
-                await asyncio.gather(sender, return_exceptions=True)
-            else:
-                await asyncio.gather(sender, return_exceptions=False)
-        finally:
-            if not sender.done():
-                sender.cancel()
-            watcher.cancel()
-            await asyncio.gather(sender, watcher, return_exceptions=True)
+class _ASGISendDisconnected(Exception):
+    """Internal marker: the ASGI server's send callable raised OSError."""
 
 
 @app.get("/backup/{device_id}/view", include_in_schema=False)
@@ -223,7 +227,11 @@ def get_device_name(device_id: DeviceID) -> str | None:
             .decode()
             .splitlines()
         )
-        return next(line.split(":")[1].strip() for line in info if line.startswith("DeviceName:"))
+        return next(
+            line.split(":")[1].strip()
+            for line in info
+            if line.startswith("DeviceName:")
+        )
     except (StopIteration, subprocess.CalledProcessError):
         return None
 
@@ -243,7 +251,11 @@ async def list_devices() -> dict[DeviceID, str | None]:
 
     :return: A dict mapping found device IDs with their friendly name.
     """
-    uuids = subprocess.check_output(["idevice_id"] + config.NETWORK_SWITCH).decode().splitlines()
+    uuids = (
+        subprocess.check_output(["idevice_id"] + config.NETWORK_SWITCH)
+        .decode()
+        .splitlines()
+    )
     return {uuid: get_device_name(uuid) for uuid in uuids}
 
 
@@ -256,7 +268,9 @@ async def backup_device(device_id: DeviceID) -> StreamingResponse:
     """
     device_name = get_device_name(device_id)
     if not device_name:
-        return StreamingResponse(f"ERROR: Device {device_id} not found!", media_type="text/plain")
+        return StreamingResponse(
+            f"ERROR: Device {device_id} not found!", media_type="text/plain"
+        )
 
     backup_dir = config.BACKUP_ROOT_PATH / device_name
     backup_dir.mkdir(parents=True, exist_ok=True)
