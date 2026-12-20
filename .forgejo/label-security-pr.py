@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -22,8 +23,17 @@ def request(path, method="GET", data=None):
         },
         method=method,
     )
-    with urlopen(req, timeout=30) as response:
-        return json.load(response), int(response.headers.get("X-Total-Count", "0"))
+    try:
+        with urlopen(req, timeout=30) as response:
+            return json.load(response), int(response.headers.get("X-Total-Count", "0"))
+    except HTTPError as error:
+        if error.code == 403 and path.split("?", 1)[0].endswith("labels"):
+            raise SystemExit(
+                f"Forgejo denied {method} {path} (HTTP 403). "
+                "Check that UPDATECLI_FORGEJO_TOKEN has both write:repository and "
+                "write:issue scopes and that its account has write access to pull requests."
+            ) from None
+        raise
 
 
 def entries(path, **filters):
