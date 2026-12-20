@@ -25,6 +25,11 @@ dev = [
     "httpx>=0.27.0",
 ]
 
+[dependency-groups]
+dev = [
+    "pre-commit>=4.7.0",
+]
+
 # Optional: uv integration section (safe to omit, but nice for clarity)
 [tool.uv]
 package = true

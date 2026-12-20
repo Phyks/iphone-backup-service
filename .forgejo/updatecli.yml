@@ -1,0 +1,31 @@
+name: Update Python dependencies
+
+scms:
+  forgejo:
+    kind: gitea
+    spec:
+      url: '{{ or (env "UPDATECLI_FORGEJO_URL") (requiredEnv "FORGEJO_SERVER_URL") }}'
+      owner: '{{ requiredEnv "FORGEJO_REPOSITORY_OWNER" }}'
+      repository: '{{ requiredEnv "UPDATECLI_REPOSITORY" }}'
+      branch: '{{ or (env "UPDATECLI_BASE_BRANCH") "main" }}'
+
+targets:
+  lockfile:
+    name: Refresh uv.lock
+    kind: shell
+    scmid: forgejo
+    disablesourceinput: true
+    spec:
+      # Updatecli runs this in its own clone, including in diff mode.
+      command: uv run --no-project --python 3.13 --with packaging==26.4 python .forgejo/update-lock.py routine
+      changedif:
+        kind: file/checksum
+        spec:
+          files:
+            - uv.lock
+
+actions:
+  pull-request:
+    kind: gitea/pullrequest
+    scmid: forgejo
+    title: Update Python dependencies

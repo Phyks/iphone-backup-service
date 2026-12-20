@@ -1,0 +1,35 @@
+name: Update vulnerable Python dependencies
+
+scms:
+  forgejo:
+    kind: gitea
+    spec:
+      url: '{{ or (env "UPDATECLI_FORGEJO_URL") (requiredEnv "FORGEJO_SERVER_URL") }}'
+      owner: '{{ requiredEnv "FORGEJO_REPOSITORY_OWNER" }}'
+      repository: '{{ requiredEnv "UPDATECLI_REPOSITORY" }}'
+      branch: '{{ or (env "UPDATECLI_BASE_BRANCH") "main" }}'
+      workingbranchprefix: updatecli-security
+
+targets:
+  lockfile:
+    name: Apply OSV fixes to uv.lock
+    kind: shell
+    scmid: forgejo
+    disablesourceinput: true
+    spec:
+      command: uv run --no-project --python 3.13 --with packaging==26.4 python .forgejo/update-lock.py security
+      environments:
+        - name: PATH
+        - name: HOME
+        - name: UPDATECLI_SECURITY_REPORT
+      changedif:
+        kind: file/checksum
+        spec:
+          files:
+            - uv.lock
+
+actions:
+  pull-request:
+    kind: gitea/pullrequest
+    scmid: forgejo
+    title: '[security] Update vulnerable Python dependencies'

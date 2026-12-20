@@ -23,8 +23,11 @@ Ensure you have [uv](https://docs.astral.sh/uv/getting-started/) on your system.
 ```
 git clone …  # Clone the repository
 cd iphone-backup-service
-uv sync  # Install dependencies, use --all-extras flag if you want the development tools as well
+uv sync  # Use --extra dev to also install the linting and test tools
 ```
+
+To enable the local Gitleaks hook, run `uv run pre-commit install --install-hooks`
+once per clone.
 
 ## Running
 

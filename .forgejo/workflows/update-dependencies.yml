@@ -1,0 +1,60 @@
+name: Update dependencies
+
+on:
+  schedule:
+    - cron: '30 6 * * 1'
+  workflow_dispatch:
+concurrency:
+  group: update-dependencies
+  cancel-in-progress: false
+
+jobs:
+  update-dependencies:
+    if: forgejo.ref == 'refs/heads/main'
+    runs-on: docker
+    timeout-minutes: 15
+    env:
+      UPDATECLI_FORGEJO_URL: ${{ vars.UPDATECLI_FORGEJO_URL }}
+      UPDATECLI_BASE_BRANCH: ${{ vars.UPDATECLI_BASE_BRANCH }}
+    steps:
+      - name: Check out Updatecli configuration
+        uses: https://github.com/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: https://github.com/astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.11.21'
+          enable-cache: false
+          github-token: ''
+
+      - name: Install Updatecli
+        uses: https://github.com/updatecli/updatecli-action@46914499113c0dc093e64a1b77dd6b6b6141dedc # v3.14.0
+        with:
+          version: v0.127.0
+
+      - name: Open or refresh the dependency update pull request
+        env:
+          UPDATECLI_GITEA_USERNAME: ${{ vars.UPDATECLI_FORGEJO_USERNAME }}
+          UPDATECLI_GITEA_TOKEN: ${{ secrets.UPDATECLI_FORGEJO_TOKEN }}
+        run: |
+          if [ -z "$UPDATECLI_GITEA_TOKEN" ]; then
+            echo 'Set the UPDATECLI_FORGEJO_TOKEN secret to publish updates to Forgejo.' >&2
+            exit 1
+          fi
+          export UPDATECLI_REPOSITORY="${FORGEJO_REPOSITORY#*/}"
+          updatecli pipeline apply --unique-tmp-dir --clean --config .forgejo/updatecli.yml
+
+      - name: Open or refresh the actions and hooks update pull request
+        env:
+          UPDATECLI_GITEA_USERNAME: ${{ vars.UPDATECLI_FORGEJO_USERNAME }}
+          UPDATECLI_GITEA_TOKEN: ${{ secrets.UPDATECLI_FORGEJO_TOKEN }}
+          UPDATECLI_GITHUB_TOKEN: ${{ secrets.UPDATECLI_GITHUB_TOKEN }}
+        run: |
+          if [ -z "$UPDATECLI_GITHUB_TOKEN" ]; then
+            echo 'Set the UPDATECLI_GITHUB_TOKEN secret for GitHub release lookups.' >&2
+            exit 1
+          fi
+          export UPDATECLI_REPOSITORY="${FORGEJO_REPOSITORY#*/}"
+          updatecli pipeline apply --unique-tmp-dir --clean --config .forgejo/updatecli-actions.yml
